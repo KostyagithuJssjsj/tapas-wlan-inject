@@ -1,263 +1,90 @@
-name: Build patched qca_cld3_wlan.ko (tapas)
+name: Build MT7612U modules (tapas 5.15.220)
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
-      - name: 1. Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: 2. Install toolchain (Android Clang 14.0.7 r450784e) and dependencies
+      - name: Install build dependencies
         run: |
-          sudo apt-get update
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            bc bison flex libssl-dev libelf-dev dwarves \
-            python3 cpio xz-utils zip kmod curl tar
-          mkdir -p "$PWD/aosp-clang"
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r450784e.tar.gz" \
-            | tar -xz -C "$PWD/aosp-clang"
-          echo "$PWD/aosp-clang/bin" >> "$GITHUB_PATH"
-          "$PWD/aosp-clang/bin/clang" --version
+            bc bison flex libssl-dev libelf-dev dwarves python3 \
+            curl git tar xz-utils kmod binutils
 
-      - name: 3. Clone Xiaomi SM6225 msm-5.15 kernel (topaz-t-oss) & modules
+      - name: Download clang-r614150 (matching kernel)
         run: |
-          git clone --depth=1 --branch android13-5.15 \
-            https://android.googlesource.com/kernel/common.git kernel
-          git clone --depth=1 --branch topaz-t-oss \
-            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git /tmp/topaz_hdrs
-          cp -rn /tmp/topaz_hdrs/include/* kernel/include/ 2>/dev/null || true
-          cp -f /tmp/topaz_hdrs/include/net/cfg80211.h kernel/include/net/cfg80211.h
-          cp -f /tmp/topaz_hdrs/include/linux/ieee80211.h kernel/include/linux/ieee80211.h
-          cp -f /tmp/topaz_hdrs/include/uapi/linux/nl80211.h kernel/include/uapi/linux/nl80211.h
-          rm -rf /tmp/topaz_hdrs
+          mkdir -p clang
+          curl -fsSL "https://github.com/yougotme101/clang/releases/download/v1.0.2/clang-r614150.tar.gz" -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C clang
+          clang/bin/clang --version
 
-          git clone --depth=1 \
-            https://github.com/xiaomi-6225-AD/android_kernel_xiaomi_sm6225-modules.git modules
-
-          if [ -f kernel/Makefile ]; then
-            KDIR="$PWD/kernel"
-          elif [ -f kernel/kernel_platform/msm-kernel/Makefile ]; then
-            KDIR="$PWD/kernel/kernel_platform/msm-kernel"
-          else
-            KDIR="$(dirname "$(find kernel -maxdepth 3 -name Makefile -exec grep -l '^VERSION = 5' {} + | head -n1)")"
-          fi
-          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
-
-          echo "=== Kernel Makefile ==="
-          head -n 5 "$KDIR/Makefile"
-          echo "=== Check qcom-iommu-util.h ==="
-          find "$KDIR" -name "qcom-iommu-util.h" || true
-
-      - name: 4. Apply TX injection patch
+      - name: Clone kernel source (kaze @ 4b452f39ff49)
         run: |
-          WLAN_DIR="$PWD/modules/qcom/opensource/wlan/qcacld-3.0"
-          ln -sfn "$WLAN_DIR" "$PWD/qcacld-3.0"
-          if ! python3 patch_inject.py "$WLAN_DIR"; then
-            (cd "$WLAN_DIR" && python3 "$GITHUB_WORKSPACE/patch_inject.py")
-          fi
+          git clone --depth=1 -b kaze https://github.com/yougotme101/kernel_msm-5.15 kernel
+          cd kernel
+          git log -1 --oneline
+          test -f arch/arm64/configs/kaze_defconfig
 
-      - name: 5. Strip -Werror from qcacld-3.0 Kbuild/Makefiles
+      - name: Configure kernel with MT76 as modules
         run: |
-          find modules/qcom/opensource/wlan -type f \( -name "Kbuild*" -o -name "*defconfig" \) \
-            -exec sed -i 's/CONFIG_PANIC_ON_BUG[[:space:]]*:=[[:space:]]*y/CONFIG_PANIC_ON_BUG := n/g; s/-DPANIC_ON_BUG//g' {} +
-          find modules/qcom/opensource/wlan -type f \( -name "Kbuild*" -o -name "Makefile*" \) \
-            -exec sed -i 's/-Werror\(=[a-zA-Z0-9_-]*\)\?//g' {} +
-          sed -i 's/-Werror=strict-prototypes//g' "${{ env.KDIR }}/Makefile"
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          cp ../device_symvers.txt Module.symvers
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang kaze_defconfig
+          ./scripts/config --enable CONFIG_MODULES
+          ./scripts/config --enable CONFIG_MODVERSIONS
+          ./scripts/config --module CONFIG_CFG80211
+          ./scripts/config --enable CONFIG_CFG80211_WEXT
+          ./scripts/config --module CONFIG_MAC80211
+          ./scripts/config --enable CONFIG_MAC80211_MESH
+          ./scripts/config --module CONFIG_MT76_CORE
+          ./scripts/config --module CONFIG_MT76_USB
+          ./scripts/config --module CONFIG_MT76x02_LIB
+          ./scripts/config --module CONFIG_MT76x02_USB
+          ./scripts/config --module CONFIG_MT76x2_COMMON
+          ./scripts/config --module CONFIG_MT76x2U
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang olddefconfig
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang modules_prepare
+          grep -E "CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_MT76.*=|CONFIG_MODVERSIONS=" .config
 
-      - name: 6. Prepare kernel tree (vermagic 5.15.41 + device_symvers)
+      - name: Build cfg80211
         run: |
-          KDIR="${{ env.KDIR }}"
-          cp device_defconfig "$KDIR/.config"
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) M=net/wireless modules
+          cat net/wireless/Module.symvers >> Module.symvers 2>/dev/null || true
 
-          sed -i 's/^SUBLEVEL =.*/SUBLEVEL = 41/' "$KDIR/Makefile"
-          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' "$KDIR/Makefile"
-          touch "$KDIR/.scmversion"
-
-          "$KDIR/scripts/config" --file "$KDIR/.config" \
-            --set-str CONFIG_LOCALVERSION "" \
-            --disable CONFIG_LOCALVERSION_AUTO \
-            --enable CONFIG_MODVERSIONS --enable CONFIG_DEBUG_INFO_BTF --enable CONFIG_DEBUG_INFO_BTF_MODULES \
-            --enable CONFIG_NL80211_TESTMODE \
-            --disable CONFIG_MODULE_SIG_ALL \
-            --disable CONFIG_MODULE_SIG_FORCE
-
-          make -C "$KDIR" \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            LOCALVERSION="" \
-            olddefconfig
-
-          make -C "$KDIR" \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            LOCALVERSION="" \
-            -j"$(nproc)" \
-            modules_prepare
-
-          mkdir -p /tmp/chk_netdev
-          cat <<'C' > /tmp/chk_netdev/chk_netdev.c
-          #include <linux/module.h>
-          #include <linux/netdevice.h>
-          char chk_off[offsetof(struct net_device, ieee80211_ptr)] __used;
-          MODULE_LICENSE("GPL");
-          C
-          echo "obj-m += chk_netdev.o" > /tmp/chk_netdev/Makefile
-          get_off() {
-            rm -f /tmp/chk_netdev/chk_netdev.ko /tmp/chk_netdev/chk_netdev.o
-            make -C "$KDIR" M=/tmp/chk_netdev ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LLVM=1 LLVM_IAS=1 LOCALVERSION="" KBUILD_MODPOST_WARN=1 modules >/dev/null
-            aarch64-linux-gnu-readelf -s /tmp/chk_netdev/chk_netdev.ko | awk '/chk_off/{printf "0x%x\n", $3; exit}'
-          }
-          OFF="$(get_off)"
-          echo "offsetof(net_device, ieee80211_ptr) = $OFF (expected 0x5d8)"
-          if [ "$OFF" = "0x5e0" ]; then
-            echo "Shifted by +8 bytes! Disabling CONFIG_TIPC..."
-            "$KDIR/scripts/config" --file "$KDIR/.config" --disable CONFIG_TIPC
-            make -C "$KDIR" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LLVM=1 LLVM_IAS=1 LOCALVERSION="" olddefconfig
-            make -C "$KDIR" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LLVM=1 LLVM_IAS=1 LOCALVERSION="" -j"$(nproc)" modules_prepare
-            OFF="$(get_off)"
-            echo "NEW offsetof(net_device, ieee80211_ptr) = $OFF"
-          fi
-          test "$OFF" = "0x2f8"
-
-          python3 - "$KDIR/Module.symvers" <<'PY'
-          import re, sys
-          out_path = sys.argv[1]
-          rows = []
-          skip = {"vmlinux", "EXPORT_SYMBOL", "EXPORT_SYMBOL_GPL"}
-          with open("device_symvers.txt", "r", encoding="utf-8", errors="ignore") as f:
-              for line in f:
-                  line = line.strip()
-                  if not line or line.startswith("#"):
-                      continue
-                  m_crc = re.search(r'0x[0-9a-fA-F]{1,8}', line)
-                  if not m_crc:
-                      continue
-                  crc_val = int(m_crc.group(0), 16)
-                  rest = line.replace(m_crc.group(0), " ")
-                  sym = None
-                  for tok in re.findall(r'[A-Za-z_][A-Za-z0-9_]*', rest):
-                      if tok not in skip:
-                          sym = tok
-                          break
-                  if sym:
-                      rows.append(f"0x{crc_val:08x}\t{sym}\tvmlinux\tEXPORT_SYMBOL\t")
-          with open(out_path, "w", encoding="utf-8", newline="\n") as out:
-              out.write("\n".join(rows) + "\n")
-          print(f"Wrote {len(rows)} symbols to {out_path}")
-          for r in rows[:3]:
-              print("  SAMPLE:", repr(r))
-          PY
-
-      - name: 7. Build qca_cld3_wlan.ko
+      - name: Build mac80211
         run: |
-          set -o pipefail
-          KDIR="${{ env.KDIR }}"
-          WLAN_DIR="$PWD/modules/qcom/opensource/wlan/qcacld-3.0"
-          CFG_H="$KDIR/include/net/cfg80211.h"
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) M=net/mac80211 modules
+          cat net/mac80211/Module.symvers >> Module.symvers 2>/dev/null || true
 
-          WLAN_PROFILE="default"
-          for prof in khaje bengal adrastea qca6174; do
-            if [ -f "$WLAN_DIR/configs/${prof}_defconfig" ]; then
-              WLAN_PROFILE="$prof"
-              break
-            fi
-          done
-          echo "Selected WLAN_PROFILE=$WLAN_PROFILE"
+      - name: Build mt76
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) M=drivers/net/wireless/mediatek/mt76 modules
 
-          EXTRA_INC=""
-          for d in $(find "$PWD/modules/qcom/opensource/wlan" -maxdepth 4 -type d -name "include" 2>/dev/null); do
-            EXTRA_INC="$EXTRA_INC -I$d"
-          done
-          for d in $(find "$WLAN_DIR/cmn/hif" -maxdepth 3 -type d ! -name pcie ! -name usb ! -name sdio ! -name ipcie 2>/dev/null); do
-            EXTRA_INC="$EXTRA_INC -I$d"
+      - name: Collect and verify
+        run: |
+          cd kernel
+          mkdir -p ../out
+          find net/wireless net/mac80211 drivers/net/wireless/mediatek/mt76 -name '*.ko' -exec cp -v {} ../out/ \;
+          ls -lh ../out/
+          for f in ../out/*.ko; do
+            echo "=== $f ==="
+            modinfo "$f" | grep -E 'vermagic|depends|name'
           done
 
-          mkdir -p "$PWD/extra_inc/soc/qcom" "$PWD/extra_inc/net"
-          for h in $(find "$PWD/modules" "$KDIR" -type f \( -name "icnss2.h" -o -name "cnss2.h" -o -name "cnss_utils.h" -o -name "cnss_prealloc.h" -o -name "cnss_nl.h" \) 2>/dev/null); do
-            echo "Found header: $h"
-            base="$(basename "$h")"
-            if [ "$base" = "icnss2.h" ]; then
-              ln -sf "$h" "$PWD/extra_inc/soc/qcom/icnss2.h"
-            else
-              ln -sf "$h" "$PWD/extra_inc/net/$base"
-            fi
-          done
-          if [ ! -e "$PWD/extra_inc/soc/qcom/icnss2.h" ]; then
-            echo "icnss2.h not in modules/kernel, fetching from Xiaomi-Redmi-Pad-SE-Resources..."
-            curl -fsSL https://raw.githubusercontent.com/Xiaomi-Redmi-Pad-SE-Resources/android_kernel_xiaomi_sm6225/lineage-23.0/include/soc/qcom/icnss2.h               -o "$PWD/extra_inc/soc/qcom/icnss2.h" || true
-          fi
-          ls -la "$PWD/extra_inc/soc/qcom/" "$PWD/extra_inc/net/"
-          test -s "$PWD/extra_inc/soc/qcom/icnss2.h"
-          EXTRA_INC="$EXTRA_INC -I$PWD/extra_inc"
-
-          MLO_FLAGS=""
-          grep -qF "unsigned int link_id" "$CFG_H" && MLO_FLAGS="$MLO_FLAGS -DCFG80211_SINGLE_NETDEV_MULTI_LINK_SUPPORT"
-          grep -qF "struct link_station_parameters" "$CFG_H" && MLO_FLAGS="$MLO_FLAGS -DCFG80211_LINK_STA_PARAMS_PRESENT"
-          grep -qF "int link_id, const u8 *mac_addr" "$CFG_H" && MLO_FLAGS="$MLO_FLAGS -DCFG80211_MLO_KEY_OPERATION_SUPPORT"
-          grep -qF "MLD address of the peer" "$CFG_H" && MLO_FLAGS="$MLO_FLAGS -DCFG80211_EXTERNAL_AUTH_MLO_SUPPORT"
-          grep -qF "unsigned int link_id, u16 punct_bitmap" "$CFG_H" && MLO_FLAGS="$MLO_FLAGS -DCFG80211_RU_PUNCT_NOTIFY"
-          echo "MLO_FLAGS=$MLO_FLAGS"
-
-          make -C "$KDIR" \
-            M="$WLAN_DIR" \
-            WLAN_ROOT="$WLAN_DIR" \
-            KERNEL_SRC="$KDIR" \
-            MODNAME=wlan \
-            CONFIG_QCA_CLD_WLAN=m \
-            CONFIG_QCA_CLD_WLAN_PROFILE="$WLAN_PROFILE" \
-            CONFIG_HIF_SNOC=y \
-            CONFIG_ICNSS2=y \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            LOCALVERSION="" \
-            KBUILD_MODPOST_WARN=1 \
-            KCFLAGS="$EXTRA_INC $MLO_FLAGS -DCONFIG_NL80211_TESTMODE=1 -Wno-error -Wno-strict-prototypes -Wno-error=strict-prototypes" \
-            -j"$(nproc)" \
-            modules 2>&1 | tee build.log || {
-              echo "=== FIRST COMPILER ERRORS ==="
-              grep -n "error:" build.log | head -n 40
-              exit 1
-            }
-
-          KO_PATH="$(find "$WLAN_DIR" -maxdepth 2 -name "*.ko" | head -n1)"
-          test -n "$KO_PATH"
-          cp "$KO_PATH" "$PWD/qca_cld3_wlan.ko"
-          llvm-strip --strip-debug "$PWD/qca_cld3_wlan.ko"
-          ls -lh "$PWD/qca_cld3_wlan.ko"
-
-          echo "=== modinfo qca_cld3_wlan.ko ==="
-          modinfo "$PWD/qca_cld3_wlan.ko"
-          echo "=== CFI & __versions check ==="
-          aarch64-linux-gnu-readelf -S "$PWD/qca_cld3_wlan.ko" | grep -E "cfi|versions" || true
-          aarch64-linux-gnu-readelf -s "$PWD/qca_cld3_wlan.ko" | grep -E "wlan_hdd_cfg80211_ops|pld_snoc_ops" || true
-          aarch64-linux-gnu-readelf -r "$PWD/qca_cld3_wlan.ko" | grep -A 3 "rela\.gnu\.linkonce\.this_module" || true
-
-      - name: 8. Package KernelSU module ZIP
-        run: |
-          mkdir -p ksu_module/vendor_dlkm/lib/modules
-          cp qca_cld3_wlan.ko ksu_module/vendor_dlkm/lib/modules/qca_cld3_wlan.ko
-          (cd ksu_module && zip -r ../tapas_wlan_inject_ksu.zip .)
-
-      - name: 9. Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: tapas-qca_cld3_wlan
-          path: |
-            qca_cld3_wlan.ko
-            tapas_wlan_inject_ksu.zip
+          name: mt7612u-modules
+          path: out/*.ko
