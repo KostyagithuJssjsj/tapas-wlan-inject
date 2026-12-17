@@ -17,6 +17,18 @@ jobs:
             bc bison flex libssl-dev libelf-dev dwarves python3 \
             curl git tar xz-utils kmod binutils
 
+      # ===== المضافة الجديدة: SWAP 24GB لمنع OOM أثناء LTO =====
+      - name: Setup SWAP 24GB
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 24
+
+      - name: Tune Swap
+        run: |
+          echo "vm.swappiness=80" | sudo tee -a /etc/sysctl.conf
+          sudo sysctl -p
+      # ========================================================
+
       - name: Download clang-r614150 (matching kernel)
         run: |
           mkdir -p clang
@@ -58,7 +70,7 @@ jobs:
         run: |
           export PATH="$PWD/clang/bin:$PATH"
           cd kernel
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) modules
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j2 modules
           head -n 5 Module.symvers
 
       - name: Collect and verify
