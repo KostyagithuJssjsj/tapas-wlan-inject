@@ -39,6 +39,8 @@ jobs:
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang kaze_defconfig
           ./scripts/config --enable CONFIG_MODULES
           ./scripts/config --enable CONFIG_MODVERSIONS
+          ./scripts/config --set-str CONFIG_LOCALVERSION "-g4b452f39ff49"
+          ./scripts/config --disable CONFIG_LOCALVERSION_AUTO
           ./scripts/config --module CONFIG_CFG80211
           ./scripts/config --enable CONFIG_CFG80211_WEXT
           ./scripts/config --module CONFIG_MAC80211
@@ -51,21 +53,43 @@ jobs:
           ./scripts/config --module CONFIG_MT76x2U
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang olddefconfig
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang modules_prepare
-          grep -E "CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_MT76.*=|CONFIG_MODVERSIONS=" .config
+          grep -E "CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_MT76.*=|CONFIG_MODVERSIONS=|CONFIG_LOCALVERSION" .config
+
+      # ===== التعديل الجديد: حذف رموز cfg80211 من Module.symvers الجذري =====
+      - name: Filter Module.symvers before building cfg80211
+        run: |
+          cd kernel
+          grep -rhoE 'EXPORT_SYMBOL(_GPL)?\([[:space:]]*[A-Za-z0-9_]+[[:space:]]*\)' net/wireless \
+            | sed -E 's/.*\([[:space:]]*([A-Za-z0-9_]+)[[:space:]]*\).*/\1/' \
+            | sort -u > /tmp/cfg80211_exports.txt
+          awk 'NR==FNR{a[$1]=1;next} !($2 in a)' /tmp/cfg80211_exports.txt Module.symvers > Module.symvers.tmp
+          mv Module.symvers.tmp Module.symvers
+          echo "Removed $(wc -l < /tmp/cfg80211_exports.txt) cfg80211 exports from root Module.symvers"
 
       - name: Build cfg80211
         run: |
           export PATH="$PWD/clang/bin:$PATH"
           cd kernel
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) M=net/wireless modules
-          cat net/wireless/Module.symvers >> Module.symvers 2>/dev/null || true
+          cat net/wireless/Module.symvers >> Module.symvers
+
+      # ===== التعديل الجديد: حذف رموز mac80211 قبل بنائها =====
+      - name: Filter Module.symvers before building mac80211
+        run: |
+          cd kernel
+          grep -rhoE 'EXPORT_SYMBOL(_GPL)?\([[:space:]]*[A-Za-z0-9_]+[[:space:]]*\)' net/mac80211 \
+            | sed -E 's/.*\([[:space:]]*([A-Za-z0-9_]+)[[:space:]]*\).*/\1/' \
+            | sort -u > /tmp/mac80211_exports.txt
+          awk 'NR==FNR{a[$1]=1;next} !($2 in a)' /tmp/mac80211_exports.txt Module.symvers > Module.symvers.tmp
+          mv Module.symvers.tmp Module.symvers
+          echo "Removed $(wc -l < /tmp/mac80211_exports.txt) mac80211 exports from root Module.symvers"
 
       - name: Build mac80211
         run: |
           export PATH="$PWD/clang/bin:$PATH"
           cd kernel
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc) M=net/mac80211 modules
-          cat net/mac80211/Module.symvers >> Module.symvers 2>/dev/null || true
+          cat net/mac80211/Module.symvers >> Module.symvers
 
       - name: Build mt76
         run: |
